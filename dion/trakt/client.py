@@ -225,12 +225,18 @@ class TraktClient:
         return None
 
     def get_playback(self, token: str) -> List[Dict[str, Any]]:
-        """Retrieve paused playback items across devices."""
+        """Retrieve paused playback items across devices.
+
+        Sets `_last_playback_request_ok` so callers can distinguish an empty
+        HTTP 200 response from a failed request.
+        """
+        self._last_playback_request_ok = False
         url = f"{self.BASE_URL}/sync/playback?extended=full"
         try:
             with httpx.Client(timeout=self.timeout) as client:
                 resp = client.get(url, headers=self._headers(token))
                 if resp.status_code == 200:
+                    self._last_playback_request_ok = True
                     return resp.json()
         except Exception as e:
             logger.warning("Failed to fetch Trakt playback items: %s", e)

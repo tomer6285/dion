@@ -203,8 +203,9 @@ def _questionary_action(menu):
         unregister_sync_refresh_listener(_on_sync_refresh)
 
 
-def select_continue(items, history, on_info=None):
+def select_continue(items, history, on_info=None, initial_message=""):
     menu = ContinueMenu(items, history)
+    menu.message = initial_message or ""
     # fzf's shell action bindings require a POSIX shell. Windows uses questionary.
     use_fzf = ui.has_fzf() and os.name != "nt"
     while True:

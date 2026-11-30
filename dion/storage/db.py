@@ -5,10 +5,12 @@ import logging
 import os
 import sqlite3
 import tempfile
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -79,9 +81,13 @@ class DatabaseManager:
                         position REAL DEFAULT 0.0,
                         duration REAL,
                         last_watched TEXT NOT NULL,
-                        hidden INTEGER DEFAULT 0
+                        hidden INTEGER DEFAULT 0,
+                        status TEXT
                     );
                 """)
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(resume_state);").fetchall()}
+                if "status" not in cols:
+                    conn.execute("ALTER TABLE resume_state ADD COLUMN status TEXT;")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_resume_last_watched ON resume_state (last_watched DESC);")
 
                 # 3. Sync queue table: durable pending additions and removals for Trakt
@@ -157,13 +163,14 @@ class DatabaseManager:
                             dur = None
                     last_watched = it.get("last_watched") or utc_now_iso()
                     hidden = 1 if imdb_id in hidden_keys else 0
+                    status = it.get("status")
 
                     conn.execute("""
                         INSERT OR REPLACE INTO resume_state (
                             imdb_id, media_type, title, year, season, episode,
-                            episode_title, position, duration, last_watched, hidden
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                    """, (imdb_id, m_type, title, year, season, episode, ep_title, pos, dur, last_watched, hidden))
+                            episode_title, position, duration, last_watched, hidden, status
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """, (imdb_id, m_type, title, year, season, episode, ep_title, pos, dur, last_watched, hidden, status))
 
                 conn.execute("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('legacy_migrated', '1');")
 
@@ -538,6 +545,23 @@ class DatabaseManager:
             row = cursor.fetchone()
             return int(row[0]) if row else 0
 
+    def get_latest_plays_by_imdb(self) -> Dict[str, Dict[str, Any]]:
+        """Get the latest play (by watched_at DESC, id DESC) for each imdb_id."""
+        with self.connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT imdb_id, media_type, title, year, season, episode,
+                       episode_title, watched_at
+                FROM plays
+                ORDER BY watched_at DESC, id DESC;
+            """)
+            latest: Dict[str, Dict[str, Any]] = {}
+            for r in cursor.fetchall():
+                mid = r["imdb_id"]
+                if mid not in latest:
+                    latest[mid] = dict(r)
+            return latest
+
     # -------------------------------------------------------------------------
     # Resume State Operations (Continue Watching)
     # -------------------------------------------------------------------------
@@ -555,6 +579,7 @@ class DatabaseManager:
         duration: Optional[float] = None,
         last_watched: Optional[str] = None,
         restore_continue: bool = True,
+        status: Optional[str] = None,
     ) -> None:
         """Update or insert resume state. At most one resume row per show/movie."""
         ts = last_watched or utc_now_iso()
@@ -573,8 +598,8 @@ class DatabaseManager:
                 cursor.execute("""
                     INSERT OR REPLACE INTO resume_state (
                         imdb_id, media_type, title, year, season, episode,
-                        episode_title, position, duration, last_watched, hidden
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        episode_title, position, duration, last_watched, hidden, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """, (
                     imdb_id,
                     media_type,
@@ -587,7 +612,115 @@ class DatabaseManager:
                     round(duration, 1) if duration else None,
                     ts,
                     hidden,
+                    status,
                 ))
+
+    def apply_resume_updates_atomic(
+        self,
+        updates: List[Dict[str, Any]],
+        deadline: Optional[float] = None,
+        should_replace: Optional[Callable[[Optional[Dict[str, Any]], Dict[str, Any]], bool]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        commit_lock: Optional[threading.Lock] = None,
+        on_committed: Optional[Callable[[], None]] = None,
+    ) -> bool:
+        """Atomically apply resume_state updates in one transaction, respecting a monotonic deadline.
+
+        Re-reads the live resume_state row inside `BEGIN IMMEDIATE` and checks `should_replace`
+        to prevent overwriting newer concurrent writes. Coordinates the short commit decision
+        with `commit_lock` and `cancel_event` so a timed-out caller never sees a late commit.
+        """
+        if not updates:
+            return True
+
+        def _aborted() -> bool:
+            return bool(
+                (cancel_event is not None and cancel_event.is_set())
+                or (deadline is not None and time.monotonic() >= deadline)
+            )
+
+        remaining = (deadline - time.monotonic()) if deadline is not None else 30.0
+        if _aborted() or remaining <= 0:
+            return False
+
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=max(0.01, remaining),
+            detect_types=sqlite3.PARSE_DECLTYPES,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {max(1, int(remaining * 1000))};")
+            conn.execute("BEGIN IMMEDIATE;")
+            if _aborted():
+                conn.execute("ROLLBACK;")
+                return False
+
+            for u in updates:
+                if _aborted():
+                    conn.execute("ROLLBACK;")
+                    return False
+                cursor = conn.cursor()
+                cursor.execute("""
+                    SELECT imdb_id, media_type, title, year, season, episode,
+                           episode_title, position, duration, last_watched, hidden, status
+                    FROM resume_state WHERE imdb_id = ?;
+                """, (u["imdb_id"],))
+                row = cursor.fetchone()
+                live_existing = dict(row) if row else None
+
+                if should_replace is not None and not should_replace(live_existing, u):
+                    continue
+
+                hidden = live_existing["hidden"] if live_existing else 0
+                if u.get("restore_continue", False):
+                    hidden = 0
+
+                conn.execute("""
+                    INSERT OR REPLACE INTO resume_state (
+                        imdb_id, media_type, title, year, season, episode,
+                        episode_title, position, duration, last_watched, hidden, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """, (
+                    u["imdb_id"],
+                    u["media_type"],
+                    u["title"],
+                    str(u["year"]) if u.get("year") else None,
+                    u.get("season"),
+                    u.get("episode"),
+                    u.get("episode_title"),
+                    round(float(u.get("position", 0.0) or 0.0), 1),
+                    round(float(u["duration"]), 1) if u.get("duration") else None,
+                    u.get("last_watched") or utc_now_iso(),
+                    hidden,
+                    u.get("status"),
+                ))
+
+            if commit_lock is not None:
+                with commit_lock:
+                    if _aborted():
+                        conn.execute("ROLLBACK;")
+                        return False
+                    conn.execute("COMMIT;")
+                    if on_committed is not None:
+                        on_committed()
+            else:
+                if _aborted():
+                    conn.execute("ROLLBACK;")
+                    return False
+                conn.execute("COMMIT;")
+                if on_committed is not None:
+                    on_committed()
+            return True
+        except sqlite3.OperationalError:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            return False
+        finally:
+            conn.close()
 
     def list_continue_watching(self, limit: Optional[int] = 15) -> List[Dict[str, Any]]:
         """List active continue watching items (hidden == 0), ordered by last_watched DESC."""
@@ -596,7 +729,7 @@ class DatabaseManager:
             if limit is not None:
                 cursor.execute("""
                     SELECT imdb_id, media_type, title, year, season, episode,
-                           episode_title, position, duration, last_watched
+                           episode_title, position, duration, last_watched, status
                     FROM resume_state
                     WHERE hidden = 0
                     ORDER BY last_watched DESC
@@ -605,7 +738,7 @@ class DatabaseManager:
             else:
                 cursor.execute("""
                     SELECT imdb_id, media_type, title, year, season, episode,
-                           episode_title, position, duration, last_watched
+                           episode_title, position, duration, last_watched, status
                     FROM resume_state
                     WHERE hidden = 0
                     ORDER BY last_watched DESC;
@@ -631,7 +764,7 @@ class DatabaseManager:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT imdb_id, media_type, title, year, season, episode,
-                       episode_title, position, duration, last_watched, hidden
+                       episode_title, position, duration, last_watched, hidden, status
                 FROM resume_state WHERE imdb_id = ?;
             """, (imdb_id,))
             row = cursor.fetchone()
@@ -642,7 +775,7 @@ class DatabaseManager:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT imdb_id, media_type, title, year, season, episode,
-                       episode_title, position, duration, last_watched
+                       episode_title, position, duration, last_watched, status
                 FROM resume_state
                 ORDER BY last_watched DESC;
             """)

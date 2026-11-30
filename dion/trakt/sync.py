@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -34,6 +35,49 @@ def parse_iso_datetime(dt_str: Any) -> Optional[datetime]:
         return None
 
 
+def should_replace_resume(
+    existing: Optional[Dict[str, Any]],
+    candidate: Dict[str, Any],
+) -> bool:
+    """Return True if `candidate` should replace `existing` in resume_state.
+
+    Compares actual timestamps, preserves partial progress in timestamp ties,
+    and avoids regressing an `up_next` entry back to `completed` for the same
+    completion timestamp.
+    """
+    if existing is None:
+        return True
+
+    cand_dt = parse_iso_datetime(candidate.get("last_watched"))
+    exist_dt = parse_iso_datetime(existing.get("last_watched"))
+    if cand_dt is None:
+        return False
+
+    # Legacy status=NULL, zero-position rows may carry a bogus timestamp stamped
+    # by older menu auto-stepping; any genuine watch/pause event supersedes them.
+    if existing.get("status") is None and float(existing.get("position", 0.0) or 0.0) == 0.0:
+        return True
+
+    if exist_dt is None:
+        return True
+
+    if cand_dt > exist_dt:
+        return True
+    if cand_dt < exist_dt:
+        return False
+
+    # Timestamp tie: preserve partial progress and derived up-next state
+    cand_pos = float(candidate.get("position", 0.0) or 0.0)
+    exist_pos = float(existing.get("position", 0.0) or 0.0)
+    if exist_pos > 0.0 and cand_pos == 0.0:
+        return False
+    if cand_pos > 0.0 and exist_pos == 0.0:
+        return True
+    if existing.get("status") == "up_next" and candidate.get("status") == "completed":
+        return False
+    return False
+
+
 class TraktSyncManager:
     """Handles synchronization of Watchlist, History, and Continue Watching between Dion and Trakt."""
 
@@ -62,15 +106,12 @@ class TraktSyncManager:
             return history_mgr.db.get_meta("last_successful_sync_time")
         return None
 
-    def fetch_continue_watching(
-        self, max_age_days: int = 60
+    def _parse_playback_items(
+        self,
+        raw_items: List[Dict[str, Any]],
+        max_age_days: int = 60,
     ) -> List[Dict[str, Any]]:
-        """Fetch paused items from Trakt, strictly filtered to the last `max_age_days` (default 60 days)."""
-        token = self.auth_mgr.get_valid_token()
-        if not token:
-            return []
-
-        raw_items = self.client.get_playback(token)
+        """Parse raw Trakt `/sync/playback` entries filtered to `max_age_days`."""
         if not raw_items:
             return []
 
@@ -106,6 +147,7 @@ class TraktSyncManager:
                     "duration": round(duration, 1) if duration else None,
                     "last_watched": paused_at.isoformat(),
                     "progress_pct": progress,
+                    "status": "paused",
                     "from_trakt": True,
                 })
 
@@ -135,10 +177,23 @@ class TraktSyncManager:
                     "duration": round(duration, 1) if duration else None,
                     "last_watched": paused_at.isoformat(),
                     "progress_pct": progress,
+                    "status": "paused",
                     "from_trakt": True,
                 })
 
         return valid_items
+
+    def fetch_continue_watching(
+        self, max_age_days: int = 60
+    ) -> List[Dict[str, Any]]:
+        """Fetch paused items from Trakt, strictly filtered to the last `max_age_days` (default 60 days)."""
+        token = self.auth_mgr.get_valid_token()
+        if not token:
+            return []
+
+        self.client._last_playback_request_ok = True
+        raw_items = self.client.get_playback(token)
+        return self._parse_playback_items(raw_items, max_age_days=max_age_days)
 
     def merge_continue_watching(
         self,
@@ -310,6 +365,363 @@ class TraktSyncManager:
             if len(items) < page_size:
                 return None, True
             page += 1
+
+    def _apply_resume_candidates(
+        self,
+        history_mgr: HistoryManager,
+        candidates_by_imdb: Dict[str, Dict[str, Any]],
+    ) -> None:
+        """Apply winning resume candidates atomically using live-row comparison."""
+        updates = [
+            {**cand, "restore_continue": False}
+            for cand in candidates_by_imdb.values()
+        ]
+        if updates:
+            history_mgr.db.apply_resume_updates_atomic(
+                updates,
+                should_replace=should_replace_resume,
+            )
+
+    def _import_history_page(
+        self,
+        history_mgr: HistoryManager,
+        page_items: List[Dict[str, Any]],
+        seen_trakt_ids: Set[int],
+        candidates_by_imdb: Dict[str, Dict[str, Any]],
+    ) -> int:
+        """Import a single Trakt history page into plays and update candidate map.
+
+        Returns the number of newly inserted plays.
+        """
+        new_in_page = 0
+        local_plays = history_mgr.db.get_all_plays()
+        for h in page_items:
+            t_id = h.get("id")
+            if t_id and t_id in seen_trakt_ids:
+                continue
+            if t_id:
+                seen_trakt_ids.add(t_id)
+
+            watched_at = h.get("watched_at")
+            h_type = h.get("type")
+
+            if h_type == "movie":
+                m = h.get("movie", {})
+                imdb_id = m.get("ids", {}).get("imdb")
+                if not imdb_id:
+                    continue
+                if history_mgr.db.is_play_pending_removal(
+                    trakt_play_id=t_id, imdb_id=imdb_id, watched_at=watched_at
+                ):
+                    continue
+
+                title = m.get("title", "Unknown")
+                year = str(m.get("year")) if m.get("year") else None
+
+                existing = [
+                    p for p in local_plays
+                    if (t_id and p.get("trakt_play_id") == t_id)
+                    or (p.get("imdb_id") == imdb_id and p.get("watched_at") == watched_at)
+                ]
+                if existing:
+                    if t_id and existing[0].get("trakt_play_id") is None:
+                        history_mgr.db.update_play_trakt_id(existing[0]["id"], t_id)
+                else:
+                    history_mgr.db.record_play(
+                        imdb_id=imdb_id,
+                        media_type="movie",
+                        title=title,
+                        year=year,
+                        watched_at=watched_at,
+                        trakt_play_id=t_id,
+                        source="trakt",
+                        queue_sync=False,
+                    )
+                    new_in_page += 1
+
+                cand = {
+                    "imdb_id": imdb_id,
+                    "media_type": "movie",
+                    "title": title,
+                    "year": year,
+                    "position": 0.0,
+                    "last_watched": watched_at,
+                    "status": "completed",
+                }
+                if should_replace_resume(candidates_by_imdb.get(imdb_id), cand):
+                    candidates_by_imdb[imdb_id] = cand
+
+            elif h_type == "episode":
+                show = h.get("show", {})
+                ep = h.get("episode", {})
+                imdb_id = show.get("ids", {}).get("imdb")
+                if not imdb_id:
+                    continue
+                s_num = ep.get("season", 1)
+                e_num = ep.get("number", 1)
+                if history_mgr.db.is_play_pending_removal(
+                    trakt_play_id=t_id, imdb_id=imdb_id, season=s_num, episode=e_num, watched_at=watched_at
+                ):
+                    continue
+
+                title = show.get("title", "Unknown")
+                year = str(show.get("year")) if show.get("year") else None
+                ep_title = ep.get("title") or f"Episode {e_num}"
+
+                existing = [
+                    p for p in local_plays
+                    if (t_id and p.get("trakt_play_id") == t_id)
+                    or (
+                        p.get("imdb_id") == imdb_id
+                        and p.get("season") == s_num
+                        and p.get("episode") == e_num
+                        and p.get("watched_at") == watched_at
+                    )
+                ]
+                if existing:
+                    if t_id and existing[0].get("trakt_play_id") is None:
+                        history_mgr.db.update_play_trakt_id(existing[0]["id"], t_id)
+                else:
+                    history_mgr.db.record_play(
+                        imdb_id=imdb_id,
+                        media_type="series",
+                        title=title,
+                        year=year,
+                        season=s_num,
+                        episode=e_num,
+                        episode_title=ep_title,
+                        watched_at=watched_at,
+                        trakt_play_id=t_id,
+                        source="trakt",
+                        queue_sync=False,
+                    )
+                    new_in_page += 1
+
+                cand = {
+                    "imdb_id": imdb_id,
+                    "media_type": "series",
+                    "title": title,
+                    "year": year,
+                    "season": s_num,
+                    "episode": e_num,
+                    "episode_title": ep_title,
+                    "position": 0.0,
+                    "last_watched": watched_at,
+                    "status": "completed",
+                }
+                if should_replace_resume(candidates_by_imdb.get(imdb_id), cand):
+                    candidates_by_imdb[imdb_id] = cand
+
+        return new_in_page
+
+    def _extract_history_candidate(
+        self,
+        history_mgr: HistoryManager,
+        h: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Build a resume candidate dict from a Trakt history entry, or None if invalid/pending removal."""
+        t_id = h.get("id")
+        watched_at = h.get("watched_at")
+        h_type = h.get("type")
+
+        if h_type == "movie":
+            m = h.get("movie", {})
+            imdb_id = m.get("ids", {}).get("imdb")
+            if not imdb_id:
+                return None
+            if history_mgr.db.is_play_pending_removal(
+                trakt_play_id=t_id, imdb_id=imdb_id, watched_at=watched_at
+            ):
+                return None
+            return {
+                "imdb_id": imdb_id,
+                "media_type": "movie",
+                "title": m.get("title", "Unknown"),
+                "year": str(m.get("year")) if m.get("year") else None,
+                "position": 0.0,
+                "last_watched": watched_at,
+                "status": "completed",
+            }
+
+        if h_type == "episode":
+            show = h.get("show", {})
+            ep = h.get("episode", {})
+            imdb_id = show.get("ids", {}).get("imdb")
+            if not imdb_id:
+                return None
+            s_num = ep.get("season", 1)
+            e_num = ep.get("number", 1)
+            if history_mgr.db.is_play_pending_removal(
+                trakt_play_id=t_id, imdb_id=imdb_id, season=s_num, episode=e_num, watched_at=watched_at
+            ):
+                return None
+            return {
+                "imdb_id": imdb_id,
+                "media_type": "series",
+                "title": show.get("title", "Unknown"),
+                "year": str(show.get("year")) if show.get("year") else None,
+                "season": s_num,
+                "episode": e_num,
+                "episode_title": ep.get("title") or f"Episode {e_num}",
+                "position": 0.0,
+                "last_watched": watched_at,
+                "status": "completed",
+            }
+
+        return None
+
+    def _merge_paused_candidates(
+        self,
+        candidates_by_imdb: Dict[str, Dict[str, Any]],
+        paused_items: List[Dict[str, Any]],
+    ) -> None:
+        """Select the latest paused episode/item per imdb_id regardless of response order."""
+        for paused_item in paused_items:
+            imdb_id = paused_item.get("imdb_id")
+            if not imdb_id:
+                continue
+            if should_replace_resume(candidates_by_imdb.get(imdb_id), paused_item):
+                candidates_by_imdb[imdb_id] = paused_item
+
+    def _collect_local_play_candidates(
+        self,
+        history_mgr: HistoryManager,
+        candidates_by_imdb: Dict[str, Dict[str, Any]],
+    ) -> None:
+        """Merge latest local plays into candidates so stale resume_state rows are repaired."""
+        for imdb_id, play in history_mgr.db.get_latest_plays_by_imdb().items():
+            cand = {
+                "imdb_id": imdb_id,
+                "media_type": play["media_type"],
+                "title": play["title"],
+                "year": play.get("year"),
+                "season": play.get("season"),
+                "episode": play.get("episode"),
+                "episode_title": play.get("episode_title"),
+                "position": 0.0,
+                "last_watched": play.get("watched_at"),
+                "status": "completed",
+            }
+            if should_replace_resume(candidates_by_imdb.get(imdb_id), cand):
+                candidates_by_imdb[imdb_id] = cand
+
+    def refresh_continue_watching(
+        self,
+        history_mgr: HistoryManager,
+        timeout_seconds: float = 5.0,
+    ) -> Tuple[bool, bool]:
+        """Refresh recent completed and paused Trakt activity within a total wall-clock budget.
+
+        Stages the SQLite write transaction on the worker thread with a coordinated
+        short commit decision under `commit_lock`, keeping caller wait strictly bounded
+        and preventing late/partial writes or legacy export after timeout.
+        Does not insert into `plays` so incremental `--sync` pagination stays intact.
+        Returns `(ok, timed_out)`.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        cancel_event = threading.Event()
+        done_event = threading.Event()
+        commit_lock = threading.Lock()
+        state: Dict[str, Any] = {"ok": False, "committed": False}
+
+        def _mark_committed() -> None:
+            state["committed"] = True
+
+        def _worker() -> None:
+            acquired = False
+            committed = False
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                acquired = _sync_lock.acquire(blocking=True, timeout=remaining)
+                if not acquired or cancel_event.is_set() or time.monotonic() >= deadline:
+                    return
+
+                token = self.auth_mgr.get_valid_token()
+                if not token or cancel_event.is_set() or time.monotonic() >= deadline:
+                    return
+
+                self.client._last_history_request_ok = True
+                self.client._last_history_page_count = None
+                history_items = self.client.get_history(token, limit=100, page=1)
+                history_ok = getattr(self.client, "_last_history_request_ok", True)
+                if not history_ok or not isinstance(history_items, list):
+                    return
+
+                if cancel_event.is_set() or time.monotonic() >= deadline:
+                    return
+
+                self.client._last_playback_request_ok = True
+                raw_playback = self.client.get_playback(token)
+                playback_ok = getattr(self.client, "_last_playback_request_ok", True)
+                if not playback_ok or not isinstance(raw_playback, list):
+                    return
+
+                if cancel_event.is_set() or time.monotonic() >= deadline:
+                    return
+
+                candidates_by_imdb: Dict[str, Dict[str, Any]] = {}
+                for h in history_items:
+                    cand = self._extract_history_candidate(history_mgr, h)
+                    if cand:
+                        imdb_id = cand["imdb_id"]
+                        if should_replace_resume(candidates_by_imdb.get(imdb_id), cand):
+                            candidates_by_imdb[imdb_id] = cand
+
+                self._collect_local_play_candidates(history_mgr, candidates_by_imdb)
+                self._merge_paused_candidates(
+                    candidates_by_imdb,
+                    self._parse_playback_items(raw_playback, max_age_days=60),
+                )
+
+                updates = [
+                    {**cand, "restore_continue": False}
+                    for cand in candidates_by_imdb.values()
+                ]
+                if not updates:
+                    with commit_lock:
+                        if cancel_event.is_set() or time.monotonic() >= deadline:
+                            return
+                        state["committed"] = True
+                        state["ok"] = True
+                        committed = True
+                    return
+
+                committed = history_mgr.db.apply_resume_updates_atomic(
+                    updates,
+                    deadline=deadline,
+                    should_replace=should_replace_resume,
+                    cancel_event=cancel_event,
+                    commit_lock=commit_lock,
+                    on_committed=_mark_committed,
+                )
+                state["ok"] = committed
+            except Exception as e:
+                logger.debug("Continue Watching refresh from Trakt failed: %s", e)
+            finally:
+                if acquired:
+                    _sync_lock.release()
+                done_event.set()
+
+            if committed:
+                try:
+                    history_mgr._sync_legacy_json()
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_worker, name="dion-trakt-continue-refresh", daemon=True)
+        t.start()
+
+        remaining = max(0.0, deadline - time.monotonic())
+        if not done_event.wait(timeout=remaining):
+            with commit_lock:
+                if not state["committed"]:
+                    cancel_event.set()
+                    return False, True
+            return True, False
+
+        return bool(state["ok"]), False
 
     def sync_history(
         self,
@@ -525,6 +937,7 @@ class TraktSyncManager:
 
             seen_trakt_ids = set()
             stopped_by_duplicate_mock = False
+            history_candidates: Dict[str, Dict[str, Any]] = {}
 
             while True:
                 self.client._last_history_request_ok = True
@@ -542,115 +955,15 @@ class TraktSyncManager:
                     stopped_by_duplicate_mock = True
                     break
 
-                new_in_page = 0
-                local_plays = history_mgr.db.get_all_plays()
-                for h in page_items:
-                    t_id = h.get("id")
-                    if t_id and t_id in seen_trakt_ids:
-                        continue
-                    if t_id:
-                        seen_trakt_ids.add(t_id)
-
-                    watched_at = h.get("watched_at")
-                    h_type = h.get("type")
-
-                    if h_type == "movie":
-                        m = h.get("movie", {})
-                        imdb_id = m.get("ids", {}).get("imdb")
-                        if not imdb_id:
-                            continue
-                        if history_mgr.db.is_play_pending_removal(
-                            trakt_play_id=t_id, imdb_id=imdb_id, watched_at=watched_at
-                        ):
-                            continue
-
-                        title = m.get("title", "Unknown")
-                        year = str(m.get("year")) if m.get("year") else None
-
-                        existing = [
-                            p for p in local_plays
-                            if (t_id and p.get("trakt_play_id") == t_id)
-                            or (p.get("imdb_id") == imdb_id and p.get("watched_at") == watched_at)
-                        ]
-                        if existing:
-                            if t_id and existing[0].get("trakt_play_id") is None:
-                                history_mgr.db.update_play_trakt_id(existing[0]["id"], t_id)
-                        else:
-                            history_mgr.db.record_play(
-                                imdb_id=imdb_id,
-                                media_type="movie",
-                                title=title,
-                                year=year,
-                                watched_at=watched_at,
-                                trakt_play_id=t_id,
-                                source="trakt",
-                                queue_sync=False,
-                            )
-                            history_mgr.db.update_resume_state(
-                                imdb_id=imdb_id,
-                                media_type="movie",
-                                title=title,
-                                year=year,
-                                position=0.0,
-                                last_watched=watched_at,
-                                restore_continue=False,
-                            )
-                            pulled_count += 1
-                            new_in_page += 1
-
-                    elif h_type == "episode":
-                        show = h.get("show", {})
-                        ep = h.get("episode", {})
-                        imdb_id = show.get("ids", {}).get("imdb")
-                        if not imdb_id:
-                            continue
-                        s_num = ep.get("season", 1)
-                        e_num = ep.get("number", 1)
-                        if history_mgr.db.is_play_pending_removal(
-                            trakt_play_id=t_id, imdb_id=imdb_id, season=s_num, episode=e_num, watched_at=watched_at
-                        ):
-                            continue
-
-                        title = show.get("title", "Unknown")
-                        year = str(show.get("year")) if show.get("year") else None
-                        ep_title = ep.get("title") or f"Episode {e_num}"
-
-                        existing = [
-                            p for p in local_plays
-                            if (t_id and p.get("trakt_play_id") == t_id)
-                            or (p.get("imdb_id") == imdb_id and p.get("season") == s_num and p.get("episode") == e_num and p.get("watched_at") == watched_at)
-                        ]
-                        if existing:
-                            if t_id and existing[0].get("trakt_play_id") is None:
-                                history_mgr.db.update_play_trakt_id(existing[0]["id"], t_id)
-                        else:
-                            history_mgr.db.record_play(
-                                imdb_id=imdb_id,
-                                media_type="series",
-                                title=title,
-                                year=year,
-                                season=s_num,
-                                episode=e_num,
-                                episode_title=ep_title,
-                                watched_at=watched_at,
-                                trakt_play_id=t_id,
-                                source="trakt",
-                                queue_sync=False,
-                            )
-                            history_mgr.db.update_resume_state(
-                                imdb_id=imdb_id,
-                                media_type="series",
-                                title=title,
-                                year=year,
-                                season=s_num,
-                                episode=e_num,
-                                episode_title=ep_title,
-                                position=0.0,
-                                last_watched=watched_at,
-                                restore_continue=False,
-                            )
-                            pulled_count += 1
-                            new_in_page += 1
+                page_candidates: Dict[str, Dict[str, Any]] = {}
+                new_in_page = self._import_history_page(
+                    history_mgr, page_items, seen_trakt_ids, page_candidates
+                )
+                pulled_count += new_in_page
+                for imdb_id, cand in page_candidates.items():
+                    if should_replace_resume(history_candidates.get(imdb_id), cand):
+                        history_candidates[imdb_id] = cand
+                self._apply_resume_candidates(history_mgr, page_candidates)
 
                 # Notify view if page had items
                 if on_page_saved:
@@ -672,6 +985,11 @@ class TraktSyncManager:
 
                 current_page += 1
 
+            # Repair any stale resume_state rows from local plays
+            local_candidates: Dict[str, Dict[str, Any]] = {}
+            self._collect_local_play_candidates(history_mgr, local_candidates)
+            self._apply_resume_candidates(history_mgr, local_candidates)
+
             # Reconcile remote deletions when a complete full pull succeeded
             if do_full and not pull_failed and not sync_failed and not is_initial and not stopped_by_duplicate_mock and seen_trakt_ids:
                 for p in history_mgr.db.get_all_plays():
@@ -684,26 +1002,10 @@ class TraktSyncManager:
             # -----------------------------------------------------------------
             try:
                 trakt_continue = self.fetch_continue_watching(max_age_days=60)
-                for item in trakt_continue:
-                    imdb_id = item["imdb_id"]
-                    existing_resume = history_mgr.db.get_resume_item(imdb_id)
-                    t_dt = parse_iso_datetime(item.get("last_watched"))
-                    loc_dt = parse_iso_datetime(existing_resume.get("last_watched")) if existing_resume else None
-
-                    if not existing_resume or (t_dt and loc_dt and t_dt > loc_dt):
-                        history_mgr.db.update_resume_state(
-                            imdb_id=imdb_id,
-                            media_type=item["media_type"],
-                            title=item["title"],
-                            year=item.get("year"),
-                            season=item.get("season"),
-                            episode=item.get("episode"),
-                            episode_title=item.get("episode_title"),
-                            position=item.get("position", 0.0),
-                            duration=item.get("duration"),
-                            last_watched=item.get("last_watched"),
-                            restore_continue=False,
-                        )
+                if getattr(self.client, "_last_playback_request_ok", True):
+                    paused_candidates: Dict[str, Dict[str, Any]] = {}
+                    self._merge_paused_candidates(paused_candidates, trakt_continue)
+                    self._apply_resume_candidates(history_mgr, paused_candidates)
             except Exception as e:
                 logger.debug("Failed to sync continue watching items: %s", e)
 

@@ -201,13 +201,15 @@ class HistoryManager:
             imdb_id = item.get("imdb_id")
             s = item.get("season")
             e = item.get("episode")
+            status = item.get("status")
             key = f"{imdb_id}:{s}:{e}" if (s is not None and e is not None) else imdb_id
 
             new_pos = None
-            if key in positions:
-                new_pos = float(positions[key])
-            elif imdb_id in positions and s is None and e is None:
-                new_pos = float(positions[imdb_id])
+            if status not in ("completed", "up_next"):
+                if key in positions:
+                    new_pos = float(positions[key])
+                elif imdb_id in positions and s is None and e is None:
+                    new_pos = float(positions[imdb_id])
 
             new_dur = None
             if key in durations:
@@ -219,6 +221,9 @@ class HistoryManager:
                 pos = new_pos if new_pos is not None else item.get("position", 0.0)
                 dur = new_dur if new_dur is not None else item.get("duration")
                 if pos != item.get("position") or dur != item.get("duration"):
+                    new_status = status
+                    if new_pos is not None and new_pos > 0 and status is None:
+                        new_status = "paused"
                     self.db.update_resume_state(
                         imdb_id=imdb_id,
                         media_type=item.get("media_type", "movie"),
@@ -231,8 +236,29 @@ class HistoryManager:
                         duration=dur,
                         last_watched=item.get("last_watched"),
                         restore_continue=False,
+                        status=new_status,
                     )
         self._sync_legacy_json()
+
+    def clear_playback_position(
+        self,
+        imdb_id: str,
+        season: Optional[int] = None,
+        episode: Optional[int] = None,
+    ) -> None:
+        """Remove saved playback position for a completed movie or episode."""
+        positions = self._load_positions()
+        changed = False
+        if season is not None and episode is not None:
+            key = f"{imdb_id}:{season}:{episode}"
+            if key in positions:
+                positions.pop(key, None)
+                changed = True
+        elif imdb_id in positions:
+            positions.pop(imdb_id, None)
+            changed = True
+        if changed:
+            self._save_positions(positions)
 
     def get_playback_position(
         self,
@@ -473,6 +499,7 @@ class HistoryManager:
         duration: Optional[float] = None,
         last_watched: Optional[str] = None,
         restore_continue: bool = True,
+        status: Optional[str] = None,
     ) -> None:
         """Update resume point without recording a play history entry."""
         if playback_position is None:
@@ -506,6 +533,7 @@ class HistoryManager:
             duration=duration,
             last_watched=last_watched or utc_now_iso(),
             restore_continue=restore_continue,
+            status=status,
         )
         self._sync_legacy_json()
 
@@ -542,6 +570,15 @@ class HistoryManager:
                 elif media and getattr(media, "runtime", None):
                     duration = parse_runtime(media.runtime)
 
+        # For backward compatibility with tests/callers: if explicitly completed or at position 0.0
+        # (and not starting playback from start), record play
+        should_record_play = is_completed
+        if should_record_play is None:
+            if playback_position == 0.0 and duration is None:
+                should_record_play = True
+
+        status = "completed" if should_record_play else ("paused" if (playback_position or 0.0) > 0.0 else None)
+
         self.update_resume_state(
             media=media,
             episode=episode,
@@ -549,14 +586,8 @@ class HistoryManager:
             duration=duration,
             last_watched=ts,
             restore_continue=restore_continue,
+            status=status,
         )
-
-        # For backward compatibility with tests/callers: if explicitly completed or at position 0.0
-        # (and not starting playback from start), record play
-        should_record_play = is_completed
-        if should_record_play is None:
-            if playback_position == 0.0 and duration is None:
-                should_record_play = True
 
         if should_record_play:
             self.record_play(
@@ -662,6 +693,48 @@ class HistoryManager:
         """Filter hidden titles and return active continue watching items."""
         self._sync_positions()
         return self.db.list_continue_watching(limit=limit)
+
+    def reconcile_legacy_resume_from_plays(self) -> bool:
+        """Repair legacy status=NULL, zero-position resume rows using latest genuine play evidence.
+
+        Preserves genuine partial pauses (position > 0) and items with an explicit status.
+        """
+        resume_items = self.db.get_all_resume_items()
+        legacy_zero = [
+            it for it in resume_items
+            if it.get("status") is None and float(it.get("position", 0.0) or 0.0) == 0.0
+        ]
+        if not legacy_zero:
+            return False
+
+        latest_plays = self.db.get_latest_plays_by_imdb()
+        updates: List[Dict[str, Any]] = []
+        for it in legacy_zero:
+            imdb_id = it.get("imdb_id")
+            play = latest_plays.get(imdb_id) if imdb_id else None
+            if not play:
+                continue
+            updates.append({
+                "imdb_id": imdb_id,
+                "media_type": play["media_type"],
+                "title": play["title"],
+                "year": play.get("year"),
+                "season": play.get("season"),
+                "episode": play.get("episode"),
+                "episode_title": play.get("episode_title"),
+                "position": 0.0,
+                "duration": None,
+                "last_watched": play.get("watched_at"),
+                "restore_continue": False,
+                "status": "completed",
+            })
+
+        if not updates:
+            return False
+        if self.db.apply_resume_updates_atomic(updates):
+            self._sync_legacy_json()
+            return True
+        return False
 
     def set_continue_hidden(self, imdb_id: str, hidden: bool) -> None:
         """Persist visibility atomically; failures leave disk unchanged."""

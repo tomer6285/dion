@@ -270,6 +270,7 @@ def play_or_download(
                 media=media,
                 episode=episode,
                 playback_position=start_time or 0.0,
+                status="paused",
             )
             if sub_delay is not None:
                 history_mgr.set_sub_delay(
@@ -386,11 +387,17 @@ def play_or_download(
                         source="scrobble" if scrobbled_play_id else "playback",
                         queue_sync=(scrobbled_play_id is None),
                     )
+                    history_mgr.clear_playback_position(
+                        media.imdb_id,
+                        season=episode.season if episode else None,
+                        episode=episode.episode if episode else None,
+                    )
                     history_mgr.update_resume_state(
                         media=media,
                         episode=episode,
                         playback_position=0.0,
                         duration=final_dur,
+                        status="completed",
                     )
                 else:
                     # Early quit: only update resume point
@@ -399,6 +406,7 @@ def play_or_download(
                         episode=episode,
                         playback_position=final_pos,
                         duration=final_dur,
+                        status="paused",
                     )
 
                 console.clear()
@@ -903,7 +911,7 @@ def main(
 
     # Start non-blocking background Trakt sync on interactive launch for connected accounts
     trakt_auth = get_trakt_auth_mgr()
-    if trakt_auth.has_credentials() and not sync and not download:
+    if trakt_auth.has_credentials() and not sync and not download and not continue_watching:
         from .trakt.background import start_background_sync
         start_background_sync(history_mgr=history_mgr, auth_mgr=trakt_auth, client=get_trakt_client())
 
@@ -965,55 +973,93 @@ def main(
     # 3. Handle continue watching selection
     if continue_watching:
         console.clear()
-        items = history_mgr.list_continue_watching()
-        if not items:
-            console.print("[yellow]No continue watching titles found.[/yellow]")
-            raise typer.Exit(0)
+        pre_refresh_items = history_mgr.list_continue_watching()
+        initial_menu_message = ""
 
-        # Advance any completed series episodes to the next episode
+        if trakt_auth.has_credentials():
+            with console.status("[bold cyan]Loading Continue Watching from Trakt…[/bold cyan]"):
+                refresh_ok, _timed_out = get_trakt_sync_mgr().refresh_continue_watching(
+                    history_mgr, timeout_seconds=5.0
+                )
+            if refresh_ok:
+                items = history_mgr.list_continue_watching()
+                if not items:
+                    console.print("[yellow]No continue watching titles found.[/yellow]")
+                    raise typer.Exit(0)
+            else:
+                if not pre_refresh_items:
+                    console.print("[yellow]Couldn’t reach Trakt, and there’s no saved progress on this device.[/yellow]")
+                    raise typer.Exit(0)
+                history_mgr.reconcile_legacy_resume_from_plays()
+                items = history_mgr.list_continue_watching()
+                initial_menu_message = "Couldn’t refresh from Trakt. Showing saved progress."
+                console.print(f"[yellow]{initial_menu_message}[/yellow]")
+        else:
+            history_mgr.reconcile_legacy_resume_from_plays()
+            items = history_mgr.list_continue_watching()
+            if not items:
+                console.print("[yellow]No continue watching titles found.[/yellow]")
+                raise typer.Exit(0)
+
+        # Derive up-next episode only for completed series entries (never for paused/up_next)
         for item in items:
             if item.get("media_type") == MediaType.SERIES.value:
                 imdb_id = item.get("imdb_id")
                 s = item.get("season")
                 e = item.get("episode")
-                if s is not None and e is not None and imdb_id:
-                    if history_mgr.is_episode_completed(imdb_id, s, e):
-                        try:
-                            all_eps = metadata_client.get_episodes(imdb_id)
-                            curr_idx = next(
-                                (
-                                    i
-                                    for i, ep_item in enumerate(all_eps)
-                                    if ep_item.season == s and ep_item.episode == e
+                status = item.get("status")
+                pos = float(item.get("position", 0.0) or 0.0)
+                should_derive_next = (
+                    status == "completed"
+                    or (
+                        status is None
+                        and pos == 0.0
+                        and s is not None
+                        and e is not None
+                        and imdb_id is not None
+                        and history_mgr.is_watched(imdb_id, s, e)
+                    )
+                )
+                if should_derive_next and s is not None and e is not None and imdb_id:
+                    try:
+                        all_eps = metadata_client.get_episodes(imdb_id)
+                        curr_idx = next(
+                            (
+                                i
+                                for i, ep_item in enumerate(all_eps)
+                                if ep_item.season == s and ep_item.episode == e
+                            ),
+                            -1,
+                        )
+                        if curr_idx != -1 and curr_idx + 1 < len(all_eps):
+                            next_ep = all_eps[curr_idx + 1]
+                            ep_dur = None
+                            if next_ep.runtime:
+                                from .storage.history import parse_runtime
+                                ep_dur = parse_runtime(next_ep.runtime)
+                            item["season"] = next_ep.season
+                            item["episode"] = next_ep.episode
+                            item["episode_title"] = next_ep.title
+                            item["position"] = 0.0
+                            item["duration"] = ep_dur
+                            item["status"] = "up_next"
+                            history_mgr.update_resume_state(
+                                media=MediaItem(
+                                    id=imdb_id,
+                                    imdb_id=imdb_id,
+                                    title=item.get("title", ""),
+                                    media_type=MediaType.SERIES,
+                                    year=item.get("year"),
                                 ),
-                                -1,
+                                episode=next_ep,
+                                playback_position=0.0,
+                                duration=ep_dur,
+                                last_watched=item.get("last_watched"),
+                                restore_continue=False,
+                                status="up_next",
                             )
-                            if curr_idx != -1 and curr_idx + 1 < len(all_eps):
-                                next_ep = all_eps[curr_idx + 1]
-                                item["season"] = next_ep.season
-                                item["episode"] = next_ep.episode
-                                item["episode_title"] = next_ep.title
-                                item["position"] = 0.0
-                                if next_ep.runtime:
-                                    from .storage.history import parse_runtime
-                                    ep_dur = parse_runtime(next_ep.runtime)
-                                    if ep_dur:
-                                        item["duration"] = ep_dur
-                                history_mgr.update_resume_state(
-                                    media=MediaItem(
-                                        id=imdb_id,
-                                        imdb_id=imdb_id,
-                                        title=item.get("title", ""),
-                                        media_type=MediaType.SERIES,
-                                        year=item.get("year"),
-                                    ),
-                                    episode=next_ep,
-                                    playback_position=0.0,
-                                    duration=item.get("duration"),
-                                    restore_continue=False,
-                                )
-                        except Exception:
-                            pass
+                    except Exception:
+                        pass
 
         # Populate missing duration data for history items
         history_mgr.populate_missing_durations(items, metadata_client)
@@ -1055,7 +1101,12 @@ def main(
             show_media_info(details, ep)
 
         from .continue_menu import select_continue
-        selected = select_continue(items, history_mgr, on_info=on_history_info)
+        selected = select_continue(
+            items,
+            history_mgr,
+            on_info=on_history_info,
+            initial_message=initial_menu_message,
+        )
         console.clear()
         if not selected:
             return
@@ -1066,7 +1117,7 @@ def main(
             console.print("[bold red]Failed to retrieve metadata for title.[/bold red]")
             raise typer.Exit(1)
 
-        saved_pos = float(selected.get("position", 0.0))
+        saved_pos = float(selected.get("position", 0.0) or 0.0)
 
         if media_type == MediaType.SERIES:
             all_episodes = metadata_client.get_episodes(details.imdb_id)
@@ -1076,22 +1127,13 @@ def main(
                 (e for e in all_episodes if e.season == s_num and e.episode == e_num),
                 None,
             )
-            if not ep and all_episodes:
-                ep = all_episodes[0]
-
-            if ep and history_mgr.is_episode_completed(details.imdb_id, ep.season, ep.episode):
-                curr_idx = next(
-                    (
-                        i
-                        for i, item in enumerate(all_episodes)
-                        if item.id == ep.id
-                        or (item.season == ep.season and item.episode == ep.episode)
-                    ),
-                    -1,
+            if not ep:
+                ep = EpisodeItem(
+                    id=f"{details.imdb_id}:{s_num}:{e_num}",
+                    season=s_num,
+                    episode=e_num,
+                    title=selected.get("episode_title") or f"Episode {e_num}",
                 )
-                if curr_idx != -1 and curr_idx + 1 < len(all_episodes):
-                    ep = all_episodes[curr_idx + 1]
-                    saved_pos = 0.0
 
             _binge_loop(
                 details,
@@ -1369,11 +1411,23 @@ def _binge_loop(
         if current_idx != -1 and current_idx + 1 < len(all_episodes):
             next_ep = all_episodes[current_idx + 1]
             history_mgr = get_history_mgr()
-            if ep and history_mgr.is_episode_completed(media.imdb_id, ep.season, ep.episode):
+            resume_item = history_mgr.get_resume_item(media.imdb_id)
+            if (
+                ep
+                and resume_item
+                and resume_item.get("status") == "completed"
+                and resume_item.get("season") == ep.season
+                and resume_item.get("episode") == ep.episode
+            ):
+                from .storage.history import parse_runtime
+                next_dur = parse_runtime(next_ep.runtime) if next_ep.runtime else None
                 history_mgr.update_resume_state(
                     media=media,
                     episode=next_ep,
                     playback_position=0.0,
+                    duration=next_dur,
+                    last_watched=resume_item.get("last_watched"),
+                    status="up_next",
                 )
 
             choices = [
@@ -1395,6 +1449,7 @@ def _binge_loop(
                     media=media,
                     episode=ep,
                     playback_position=0.0,
+                    status="paused",
                 )
             elif action == "select_episode":
                 # Re-select episode
@@ -1424,6 +1479,7 @@ def _binge_loop(
                     media=media,
                     episode=ep,
                     playback_position=0.0,
+                    status="paused",
                 )
             elif action == "select_episode":
                 history_mgr = get_history_mgr()

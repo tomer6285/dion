@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
 
 import questionary
-from prompt_toolkit.formatted_text import ANSI
+from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 from .console import console
 from rich.panel import Panel
 from rich.text import Text
@@ -244,7 +244,10 @@ def questionary_select(
 
     while True:
         prompt_text = prompt() if callable(prompt) else prompt
-        q_choices = [questionary.Choice(title=ANSI(display), value=val) for display, val in choices]
+        q_choices = [
+            questionary.Choice(title=list(to_formatted_text(ANSI(display))), value=val)
+            for display, val in choices
+        ]
         inst_parts = ["Use arrows or j/k to navigate"]
         if on_watch:
             inst_parts.append("[w] for watched toggle")

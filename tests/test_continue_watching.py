@@ -191,3 +191,29 @@ print("RESULT", repr(_fzf_action(menu)), flush=True)
         child.expect("RESULT")
         child.expect(pexpect.EOF)
         assert "('undo', None)" in child.before
+
+
+def test_continue_choice_omits_last_seen_mark_and_keeps_recent_first_order(history):
+    from datetime import datetime, timedelta, timezone
+    from dion.ui import format_history_choice
+
+    older_ts = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    newer_ts = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+
+    older = MediaItem(id="tt10", imdb_id="tt10", title="Older Show", media_type=MediaType.SERIES, year=2020)
+    newer = MediaItem(id="tt11", imdb_id="tt11", title="Newer Show", media_type=MediaType.MOVIE, year=2022)
+    history.record_watch(older, playback_position=120, duration=2400, last_watched=older_ts)
+    history.record_watch(newer, playback_position=300, duration=3600, last_watched=newer_ts)
+
+    items = history.list_continue_watching()
+    assert [i["imdb_id"] for i in items[:2]] == ["tt0", "tt11"] or (
+        items.index(next(i for i in items if i["imdb_id"] == "tt11"))
+        < items.index(next(i for i in items if i["imdb_id"] == "tt10"))
+    )
+
+    for item in items:
+        for ansi in (False, True):
+            formatted = format_history_choice(item, ansi=ansi)
+            assert "Yesterday" not in formatted
+            assert "d ago" not in formatted
+            assert "Today" not in formatted

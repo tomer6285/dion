@@ -491,13 +491,6 @@ def format_history_choice(item: Dict[str, Any], ansi: bool = True) -> str:
             prog_str = f"\033[33m{prog_str}\033[0m"
         parts.append(prog_str)
 
-    # Relative time
-    rel_time = format_relative_time(item.get("last_watched"))
-    if rel_time:
-        if ansi:
-            rel_time = f"\033[2m{rel_time}\033[0m"
-        parts.append(rel_time)
-
     return "  ·  ".join(parts)
 
 

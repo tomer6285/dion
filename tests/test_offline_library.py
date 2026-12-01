@@ -23,6 +23,7 @@ from dion.player.downloader import DownloadTask, StreamDownloader
 from dion.player.mpv import MpvPlayer
 from dion.storage import HistoryManager, SettingsManager
 from dion.storage.db import DatabaseManager
+from dion.ui import strip_ansi
 
 
 def test_cli_rejects_library_alias_and_dispatches_offline_before_network(tmp_path):
@@ -65,9 +66,10 @@ def test_cli_downloader_keeps_long_output_only():
     runner = CliRunner()
     help_res = runner.invoke(cli.app, ["--help"])
     assert help_res.exit_code == 0
-    assert "--output" in help_res.output
-    assert "--library-dir" in help_res.output
-    assert "--library " not in help_res.output
+    help_text = strip_ansi(help_res.output)
+    assert "--output" in help_text
+    assert "--library-dir" in help_text
+    assert "--library " not in help_text
 
 
 def test_filename_parsing_and_series_grouping_and_partials(tmp_path):
@@ -368,8 +370,9 @@ def test_same_title_series_grouping_and_duplicate_label_disambiguation(tmp_path)
     assert len(top_labels) == len(set(top_labels))
     assert any("2001" in lbl for lbl in top_labels)
     assert any("2005" in lbl for lbl in top_labels)
-    assert any("uk/Dune.(2021).mp4" in lbl for lbl in top_labels)
-    assert any("us/Dune.(2021).mp4" in lbl for lbl in top_labels)
+    for folder in ("uk", "us"):
+        relative_path = str(Path(folder) / "Dune.(2021).mp4")
+        assert any(relative_path in label for label in top_labels)
 
     sev_group = next(s for s in scan.series if s.title == "Severance")
     ep_choices = _build_episode_choices(sev_group.seasons[1], {}, lib_dir)

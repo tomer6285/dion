@@ -43,7 +43,17 @@ class DatabaseManager:
 
     def _init_db(self) -> None:
         with self.connection() as conn:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            # SQLite can return BUSY immediately when another process or thread
+            # is enabling WAL on a new database, even with a busy timeout.
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL;").close()
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "database is locked" not in str(exc) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
             conn.execute("PRAGMA foreign_keys=ON;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             
@@ -115,6 +125,20 @@ class DatabaseManager:
                     CREATE TABLE IF NOT EXISTS sync_meta (
                         key TEXT PRIMARY KEY,
                         value TEXT
+                    );
+                """)
+
+                # 5. Offline library metadata index (per-path durable upsert)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS offline_library (
+                        file_path TEXT PRIMARY KEY,
+                        imdb_id TEXT,
+                        media_type TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        year TEXT,
+                        season INTEGER,
+                        episode INTEGER,
+                        episode_title TEXT
                     );
                 """)
 
@@ -897,3 +921,60 @@ class DatabaseManager:
         with self.connection() as conn:
             with conn:
                 conn.execute("INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?);", (key, value))
+
+    # -------------------------------------------------------------------------
+    # Offline Library Metadata Index
+    # -------------------------------------------------------------------------
+
+    def upsert_offline_library_entry(
+        self,
+        file_path: str,
+        imdb_id: str,
+        media_type: str,
+        title: str,
+        year: Optional[str] = None,
+        season: Optional[int] = None,
+        episode: Optional[int] = None,
+        episode_title: Optional[str] = None,
+    ) -> None:
+        """Atomically insert or update local download metadata for a single file path."""
+        with self.connection() as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO offline_library (
+                        file_path, imdb_id, media_type, title, year, season, episode, episode_title
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(file_path) DO UPDATE SET
+                        imdb_id = excluded.imdb_id,
+                        media_type = excluded.media_type,
+                        title = excluded.title,
+                        year = excluded.year,
+                        season = excluded.season,
+                        episode = excluded.episode,
+                        episode_title = excluded.episode_title;
+                    """,
+                    (file_path, imdb_id, media_type, title, year, season, episode, episode_title),
+                )
+
+    def get_offline_library_index(self) -> Dict[str, Dict[str, Any]]:
+        """Return retained local download metadata keyed by resolved file path."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT file_path, imdb_id, media_type, title, year, season, episode, episode_title
+                FROM offline_library;
+                """
+            ).fetchall()
+            return {
+                row["file_path"]: {
+                    "imdb_id": row["imdb_id"] or "",
+                    "media_type": row["media_type"],
+                    "title": row["title"],
+                    "year": row["year"],
+                    "season": row["season"],
+                    "episode": row["episode"],
+                    "episode_title": row["episode_title"],
+                }
+                for row in rows
+            }

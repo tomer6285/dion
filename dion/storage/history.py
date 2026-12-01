@@ -260,6 +260,10 @@ class HistoryManager:
         if changed:
             self._save_positions(positions)
 
+    def get_all_playback_positions(self) -> Dict[str, float]:
+        """Return a snapshot of all saved playback positions keyed by playback key."""
+        return self._load_positions()
+
     def get_playback_position(
         self,
         imdb_id: str,
@@ -791,6 +795,25 @@ class HistoryManager:
     # -------------------------------------------------------------------------
     # Subtitle Delay Persistence
     # -------------------------------------------------------------------------
+
+    def get_sub_delay_by_key(self, key: str) -> float:
+        """Get saved subtitle delay in seconds for an exact key without IMDb fallback."""
+        if not key:
+            return 0.0
+        delays_file = self.config_dir / "sub_delays.json"
+        if not delays_file.exists():
+            return 0.0
+        try:
+            with open(delays_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if not isinstance(data, dict):
+                    return 0.0
+                val = data.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    return float(val)
+                return 0.0
+        except Exception:
+            return 0.0
 
     def get_sub_delay(
         self,

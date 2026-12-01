@@ -86,7 +86,7 @@ def get_downloader() -> StreamDownloader:
     global _downloader
     if _downloader is None:
         from .player import StreamDownloader
-        _downloader = StreamDownloader()
+        _downloader = StreamDownloader(config_dir=get_settings_mgr().config_dir)
     return _downloader
 
 
@@ -795,7 +795,13 @@ def main(
         False, "--best", help="Automatically pick the first server without asking."
     ),
     output_dir: Optional[Path] = typer.Option(
-        None, "-o", "--output", help="Output directory for downloads."
+        None, "--output", help="Output directory for downloads."
+    ),
+    offline: bool = typer.Option(
+        False, "-o", help="Browse and play downloaded media from your offline library."
+    ),
+    library_dir: Optional[Path] = typer.Option(
+        None, "--library-dir", help="Override directory scanned for offline library media."
     ),
     sub_delay: Optional[float] = typer.Option(
         None, "--sub-delay", help="Subtitle delay offset in seconds (e.g. 1.85 or -0.5)."
@@ -825,9 +831,23 @@ def main(
         interactive_settings_menu()
         raise typer.Exit(0)
 
-    metadata_client = get_metadata_client()
     history_mgr = get_history_mgr()
     settings_mgr = get_settings_mgr()
+
+    # 2. Handle offline library before any metadata, provider, Discord, or Trakt network work
+    if offline:
+        from .library import run_offline_library
+
+        target_dir = library_dir.expanduser() if library_dir is not None else settings_mgr.download_dir
+        exit_code = run_offline_library(
+            library_dir=target_dir,
+            settings_mgr=settings_mgr,
+            history_mgr=history_mgr,
+            player=get_player(),
+        )
+        raise typer.Exit(exit_code)
+
+    metadata_client = get_metadata_client()
 
     # Handle Trakt CLI subcommands (e.g. 'dion trakt login', 'dion trakt status', etc.)
     if query and query.strip().lower() == "trakt":

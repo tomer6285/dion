@@ -287,13 +287,24 @@ dion "Severance" -s 1 -d --all -f mkv
 dion "Severance" -s 1 -d --all -C 3
 
 # Specify a custom download folder
-dion "Blade Runner 2049" -d -o ~/Movies
+dion "Blade Runner 2049" -d --output ~/Movies
 ```
 
 All downloaded files automatically include:
 - **Soft-Muxed Subtitles:** Selectable `.srt`/`.vtt` subtitle tracks embedded directly in the container without re-encoding video.
 - **Rich Progress Dashboard:** Multi-task concurrent progress bars showing download speeds (MB/s), percentages, and ETAs.
 - **Metadata Tags & Cover Art:** Apple TV / Jellyfin / Plex compatible tags (title, season, episode, year, overview, and poster artwork).
+
+### Offline Library
+Browse and play your downloaded `.mp4` and `.mkv` files completely offline—no internet connection or Trakt/metadata access required:
+```bash
+# Open the offline library from your configured download directory
+dion -o
+
+# Override the directory to scan
+dion -o --library-dir ~/Movies
+```
+Dion recognizes `Title.(Year)` movies and `Show.S02E04` episodes, groups shows by season, and uses embedded subtitles according to your settings. With mpv, it remembers each file's playback position separately from streaming history and offers Resume and Start Over.
 
 ### Auto-Pick Best Server
 Skip the stream server selection menu and immediately start playback on the first working server:
@@ -347,7 +358,9 @@ Options:
       --overwrite, --force  Overwrite existing downloaded files.
       --best                Automatically pick the first server without prompting.
   -d, --download            Download the media instead of streaming.
-  -o, --output <path>       Output directory for downloads (default: ~/Downloads).
+      --output <path>       Output directory for downloads (default: ~/Downloads).
+  -o                        Browse and play downloaded media from your offline library.
+      --library-dir <path>  Override directory scanned for offline library media.
       --sub-delay <float>   Subtitle delay offset in seconds (e.g. 1.85 or -0.5).
   -U, --update              Update Dion to the latest release (pipx or standalone).
       --force-update        Force reinstall of latest release even if up to date.

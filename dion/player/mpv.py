@@ -59,22 +59,30 @@ local pos_file = (config_dir ~= "") and (config_dir .. "/playback_positions.json
 local dur_file = (config_dir ~= "") and (config_dir .. "/playback_durations.json") or nil
 local comp_file = (config_dir ~= "") and (config_dir .. "/playback_completions.json") or nil
 
-local pos_key = imdb_id
-if season ~= "" and episode ~= "" then
-    pos_key = imdb_id .. ":" .. season .. ":" .. episode
+local pos_key = mp.get_opt("dion_pos_key", "")
+if pos_key == "" then
+    pos_key = imdb_id
+    if season ~= "" and episode ~= "" then
+        pos_key = imdb_id .. ":" .. season .. ":" .. episode
+    end
 end
 
-local delay_key = imdb_id
-if season ~= "" and episode ~= "" and server ~= "" then
-    delay_key = imdb_id .. ":" .. season .. ":" .. episode .. ":" .. server
-elseif server ~= "" then
-    delay_key = imdb_id .. ":" .. server
-elseif season ~= "" and episode ~= "" then
-    delay_key = imdb_id .. ":" .. season .. ":" .. episode
+local custom_delay_key = mp.get_opt("dion_delay_key", "")
+local delay_key = custom_delay_key
+if delay_key == "" then
+    delay_key = imdb_id
+    if season ~= "" and episode ~= "" and server ~= "" then
+        delay_key = imdb_id .. ":" .. season .. ":" .. episode .. ":" .. server
+    elseif server ~= "" then
+        delay_key = imdb_id .. ":" .. server
+    elseif season ~= "" and episode ~= "" then
+        delay_key = imdb_id .. ":" .. season .. ":" .. episode
+    end
 end
 
 local function load_saved_delay()
-    if not delays_file or imdb_id == "" then return 0.0 end
+    if not delays_file then return 0.0 end
+    if custom_delay_key == "" and imdb_id == "" then return 0.0 end
     local f = io.open(delays_file, "r")
     if not f then return 0.0 end
     local content = f:read("*all")
@@ -83,6 +91,9 @@ local function load_saved_delay()
     local data = {}
     for k, v in content:gmatch('"([^"]+)"%s*:%s*([%-0-9%.]+)') do
         data[k] = tonumber(v)
+    end
+    if custom_delay_key ~= "" then
+        return data[custom_delay_key] or 0.0
     end
     local candidates = {}
     if season ~= "" and episode ~= "" and server ~= "" then
@@ -104,7 +115,7 @@ local function load_saved_delay()
 end
 
 local function save_delay(delay)
-    if not delays_file or imdb_id == "" then return end
+    if not delays_file or delay_key == "" then return end
     local data = {}
     local f = io.open(delays_file, "r")
     if f then
@@ -556,6 +567,8 @@ end)
         episode: Optional[EpisodeItem] = None,
         start_time: Optional[float] = None,
         sub_delay: Optional[float] = None,
+        pos_key: Optional[str] = None,
+        delay_key: Optional[str] = None,
     ) -> int:
         """Launch the media player with the stream source and required headers."""
         if not self.executable:
@@ -576,13 +589,19 @@ end)
 
         # Resolve persistent subtitle delay if not explicitly provided
         config_dir = self.settings_mgr.config_dir
+        is_local_source = bool(source and source.server == "local")
         if sub_delay is None:
-            sub_delay = HistoryManager(config_dir).get_sub_delay(
-                media.imdb_id,
-                season=episode.season if episode else None,
-                episode=episode.episode if episode else None,
-                server=source.server if source else None,
-            )
+            if delay_key:
+                sub_delay = HistoryManager(config_dir).get_sub_delay_by_key(delay_key)
+            elif is_local_source:
+                sub_delay = 0.0
+            else:
+                sub_delay = HistoryManager(config_dir).get_sub_delay(
+                    media.imdb_id,
+                    season=episode.season if episode else None,
+                    episode=episode.episode if episode else None,
+                    server=source.server if source else None,
+                )
 
         lua_script = self._ensure_lua_script()
 
@@ -597,6 +616,8 @@ end)
             pruned_file = self._prune_hls_playlist(source, sub_lang)
             if pruned_file:
                 play_url = str(pruned_file)
+        if not pruned_file and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", play_url):
+            play_url = str(Path(play_url).expanduser().resolve())
 
         # Solution 2: Select primary external subtitle for instant launch and queue remainder for background loading
         pref_set = {sub_lang.strip().lower(), "en", "eng", "english"}
@@ -642,6 +663,10 @@ end)
             f"dion_imdb={media.imdb_id}",
             f"dion_config={config_dir.as_posix()}",
         ]
+        if pos_key:
+            script_opts.append(f"dion_pos_key={pos_key}")
+        if delay_key:
+            script_opts.append(f"dion_delay_key={delay_key}")
         if source and source.server:
             script_opts.append(f"dion_server={source.server.strip().lower()}")
         if episode:
@@ -681,7 +706,8 @@ end)
 
             # Stream connection stability & protocol whitelist for pruned local playlists.
             # Use -append for protocol_whitelist so mpv does not split its commas across AVOptions.
-            cmd.append("--demuxer-lavf-o=reconnect=1,reconnect_delay_max=2")
+            if source.url.startswith(("http://", "https://")):
+                cmd.append("--demuxer-lavf-o=reconnect=1,reconnect_delay_max=2")
             if pruned_file:
                 cmd.append("--demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto")
             cmd.append("--force-window=immediate")
@@ -734,7 +760,8 @@ end)
             cmd.append("--mpv-hwdec=auto-safe")
             cmd.append("--mpv-profile=fast")
             cmd.append("--mpv-msg-level=all=error")
-            cmd.append("--mpv-demuxer-lavf-o=reconnect=1,reconnect_delay_max=2")
+            if source.url.startswith(("http://", "https://")):
+                cmd.append("--mpv-demuxer-lavf-o=reconnect=1,reconnect_delay_max=2")
             if pruned_file:
                 cmd.append("--mpv-demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto")
             cmd.append("--mpv-keep-open=no")
@@ -789,7 +816,9 @@ end)
             if start_time and start_time > 10:
                 cmd.append(f"--start-time={int(start_time)}")
 
-        # Target video URL (pruned playlist or original stream URL)
+        # Target video URL (pruned playlist or original stream URL / local path)
+        if is_mpv or "vlc" in self.executable.lower():
+            cmd.append("--")
         cmd.append(play_url)
 
         try:

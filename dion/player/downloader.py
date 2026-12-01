@@ -9,8 +9,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
-import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 import zipfile
 
@@ -141,11 +141,45 @@ class BatchDownloadResult:
 class StreamDownloader:
     """Downloads media streams with soft-subtitle muxing, metadata tagging, and multi-progress dashboards."""
 
-    def __init__(self):
+    def __init__(self, config_dir: Optional[Path] = None):
         self.yt_dlp = shutil.which("yt-dlp")
         self.ffmpeg = shutil.which("ffmpeg")
         self._active_procs: Set[subprocess.Popen] = set()
         self._proc_lock = threading.Lock()
+        self.config_dir = config_dir
+
+    def _handle_download_complete(
+        self,
+        output_path: Path,
+        media: MediaItem,
+        episode: Optional[EpisodeItem] = None,
+    ) -> None:
+        """Shared completion hook for single and batch downloads."""
+        try:
+            from ..library import record_completed_download
+            from ..platforms import prepare_config_directory
+
+            cfg_dir = self.config_dir or prepare_config_directory()
+            record_completed_download(cfg_dir, output_path, media, episode)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _create_temp_dir(output_path: Path) -> Path:
+        """Create a unique hidden staging directory on the same filesystem as output_path."""
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=f".tmp_{output_path.stem}_", dir=output_path.parent))
+
+    @staticmethod
+    def _publish_staged_file(staged_path: Path, output_path: Path) -> bool:
+        """Atomically publish a staged media file to its final destination on the same filesystem."""
+        try:
+            if not staged_path.is_file() or staged_path.stat().st_size == 0:
+                return False
+            os.replace(staged_path, output_path)
+            return True
+        except Exception:
+            return False
 
     def is_available(self) -> bool:
         return bool(self.yt_dlp or self.ffmpeg)
@@ -601,9 +635,9 @@ class StreamDownloader:
             console=console,
         )
 
-        temp_dir = output_path.parent / f".tmp_{output_path.stem}_{int(time.time())}"
-        temp_dir.mkdir(parents=True, exist_ok=True)
+        temp_dir = self._create_temp_dir(output_path)
         temp_video_path = temp_dir / f"raw_stream.{video_format.lstrip('.')}"
+        staged_output_path = temp_dir / f"final{output_path.suffix}"
 
         try:
             with progress:
@@ -631,12 +665,13 @@ class StreamDownloader:
                 subtitles = self._prepare_subtitles(source, media, episode, temp_dir, provider_manager)
                 cover_art = self._prepare_cover_artwork(media.poster, temp_dir)
 
-                # Step 3: Mux subtitles & tags
+                # Step 3: Mux subtitles & tags into hidden staging path, then atomically publish
                 mux_ok = self._mux_subtitles_and_metadata(
-                    temp_video_path, output_path, media, episode, subtitles, cover_art, video_format
+                    temp_video_path, staged_output_path, media, episode, subtitles, cover_art, video_format
                 )
 
-                if mux_ok:
+                if mux_ok and self._publish_staged_file(staged_output_path, output_path):
+                    self._handle_download_complete(output_path, media, episode)
                     progress.update(tid, completed=100, status="[bold green]✓ Done[/bold green]")
                     return 0
                 else:
@@ -766,9 +801,9 @@ class StreamDownloader:
                     return False
 
                 # Step 2: Download stream
-                temp_dir = out_path.parent / f".tmp_{out_path.stem}_{int(time.time())}"
-                temp_dir.mkdir(parents=True, exist_ok=True)
+                temp_dir = self._create_temp_dir(out_path)
                 temp_video_path = temp_dir / f"raw_stream.{video_format.lstrip('.')}"
+                staged_out_path = temp_dir / f"final{out_path.suffix}"
 
                 try:
                     def on_progress(pct: float, speed: str, eta: str):
@@ -786,12 +821,13 @@ class StreamDownloader:
                     subtitles = self._prepare_subtitles(source, media, ep, temp_dir, provider_manager)
                     cover_art = self._prepare_cover_artwork(media.poster, temp_dir)
 
-                    # Step 4: Mux subtitles & metadata
+                    # Step 4: Mux subtitles & metadata into hidden staging path, then atomically publish
                     mux_ok = self._mux_subtitles_and_metadata(
-                        temp_video_path, out_path, media, ep, subtitles, cover_art, video_format
+                        temp_video_path, staged_out_path, media, ep, subtitles, cover_art, video_format
                     )
 
-                    if mux_ok:
+                    if mux_ok and self._publish_staged_file(staged_out_path, out_path):
+                        self._handle_download_complete(out_path, media, ep)
                         progress.update(tid, completed=100, speed="", eta="", status="[bold green]✓ Done[/bold green]")
                         with lock:
                             completed_count += 1
